@@ -3,18 +3,14 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use syn::{Fields, FnArg, Item, ReturnType, Type};
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-env-changed=FASSIONFRUIT_METADATA_DIR");
 
-    let source = fs::read_to_string("src/lib.rs").expect("failed to read nsocket-ffi Rust source");
-    let syntax = syn::parse_file(&source)
-        .expect("failed to parse nsocket-ffi Rust source for FassionFruit metadata");
-
-    let items = collect_items(&syntax.items);
+    let items = collect_source_items(Path::new("src"));
     let structure_names: HashSet<String> = items
         .iter()
         .filter_map(|item| match item {
@@ -166,14 +162,14 @@ fn main() {
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(0),
         "library": env::var("CARGO_CRATE_NAME")
-            .or_else(|_| env::var("CARGO_PKG_NAME"))
-            .expect("missing Cargo crate name"),
+            .unwrap_or_else(|_| env::var("CARGO_PKG_NAME").expect("missing Cargo package name").replace('-', "_")),
         "functions": functions,
         "structures": structures
     });
     let output = env::var_os("FASSIONFRUIT_METADATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env::var_os("OUT_DIR").expect("missing OUT_DIR")));
+    println!("cargo:rerun-if-changed={}", output.display());
     fs::create_dir_all(&output).expect("failed to create FassionFruit metadata directory");
     let crate_name = env::var("CARGO_CRATE_NAME")
         .or_else(|_| env::var("CARGO_PKG_NAME"))
@@ -183,14 +179,24 @@ fn main() {
         .expect("failed to write FassionFruit metadata");
 }
 
-fn collect_items(items: &[Item]) -> Vec<&Item> {
+fn collect_source_items(directory: &Path) -> Vec<Item> {
+    let mut files = fs::read_dir(directory)
+        .expect("failed to read nsocket-ffi source directory")
+        .map(|entry| entry.expect("failed to read source entry").path())
+        .filter(|path| path.is_dir() || path.extension().is_some_and(|ext| ext == "rs"))
+        .collect::<Vec<_>>();
+    files.sort();
+
     let mut collected = Vec::new();
-    for item in items {
-        collected.push(item);
-        if let Item::Mod(module) = item {
-            if let Some((_, nested)) = &module.content {
-                collected.extend(collect_items(nested));
-            }
+    for path in files {
+        if path.is_dir() {
+            collected.extend(collect_source_items(&path));
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+            let source = fs::read_to_string(&path).expect("failed to read nsocket-ffi Rust source");
+            let syntax = syn::parse_file(&source)
+                .expect("failed to parse nsocket-ffi Rust source for FassionFruit metadata");
+            collected.extend(syntax.items);
         }
     }
     collected

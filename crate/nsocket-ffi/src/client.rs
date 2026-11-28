@@ -61,7 +61,7 @@ pub unsafe extern "C" fn nsocket_client_send_text(
             .block_on(async {
                 let obj = object.lock().await;
                 match &*obj {
-                    Object::Client(c) => core(c.send(Message::Text(text.into())).await),
+                    Object::Client(c) => core(c.send(Message::Text(text.to_owned().into())).await),
                     _ => Err(NsocketStatus::InvalidHandle),
                 }
             })
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn nsocket_client_send_binary(
             .block_on(async {
                 let obj = object.lock().await;
                 match &*obj {
-                    Object::Client(c) => core(c.send(Message::Binary(bytes.into())).await),
+                    Object::Client(c) => core(c.send(Message::Binary(bytes.to_vec().into())).await),
                     _ => Err(NsocketStatus::InvalidHandle),
                 }
             })
@@ -111,20 +111,22 @@ pub unsafe extern "C" fn nsocket_client_receive(
             *len = 0
         };
         let object = handle::get(id).map_err(|_| NsocketStatus::InvalidHandle)?;
-        let message = runtime::get()
-            .map_err(|_| NsocketStatus::RuntimeError)?
-            .block_on(async {
-                let mut obj = object.lock().await;
-                match &mut *obj {
-                    Object::Client(c) => core(c.receive().await),
-                    _ => Err(NsocketStatus::InvalidHandle),
-                }
-            })?;
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = rt.block_on(async {
+            let obj = object.lock().await;
+            match &*obj {
+                Object::Client(c) => c.connection_handle().map_err(|_| NsocketStatus::CoreError),
+                _ => Err(NsocketStatus::InvalidHandle),
+            }
+        })?;
+        let message = rt
+            .block_on(connection.recv())
+            .map_err(|_| NsocketStatus::CoreError)?;
         match message {
             Some(Message::Text(t)) => write_buffer(1, t.as_bytes().to_vec(), kind, data, len),
             Some(Message::Binary(b)) => write_buffer(2, b.to_vec(), kind, data, len),
+            Some(Message::Close(_)) | None => Ok(()),
             Some(_) => Err(NsocketStatus::CoreError),
-            None => Ok(()),
         }
     })
     .map(|_| NsocketStatus::Ok)

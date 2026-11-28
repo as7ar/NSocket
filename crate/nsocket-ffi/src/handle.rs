@@ -10,7 +10,7 @@ use std::{
 pub(crate) enum Object {
     Client(WebSocketClient),
     Server(Arc<WebSocketServer>),
-    Connection(WebSocketConnection),
+    Connection(Arc<WebSocketConnection>),
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static OBJECTS: OnceLock<Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Object>>>>> = OnceLock::new();

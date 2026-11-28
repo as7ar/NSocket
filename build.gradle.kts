@@ -27,6 +27,10 @@ tasks.test {
     useJUnitPlatform()
 }
 
+tasks.named("fassionfruitNativeBuild") {
+    mustRunAfter("processTestResources")
+}
+
 fassionfruit {
     native {
         sourceDirectory.set(layout.projectDirectory)

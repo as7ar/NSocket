@@ -66,7 +66,7 @@ pub extern "C" fn nsocket_server_accept(id: u64, out: *mut u64) -> NsocketStatus
         let c = rt
             .block_on(server.accept())
             .map_err(|_| NsocketStatus::CoreError)?;
-        let cid = handle::insert(Object::Connection(c));
+        let cid = handle::insert(Object::Connection(std::sync::Arc::new(c)));
         if cid == 0 {
             return Err(NsocketStatus::RuntimeError);
         }
@@ -109,16 +109,10 @@ pub extern "C" fn nsocket_connection_send_text(
 ) -> NsocketStatus {
     ffi(|| {
         let text = input(data, len)?;
-        let o = handle::get(id).map_err(|_| NsocketStatus::InvalidHandle)?;
-        runtime::get()
-            .map_err(|_| NsocketStatus::RuntimeError)?
-            .block_on(async {
-                let o = o.lock().await;
-                match &*o {
-                    Object::Connection(c) => core(c.send_text(text).await),
-                    _ => Err(NsocketStatus::InvalidHandle),
-                }
-            })
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = get_connection(rt, id)?;
+        rt.block_on(connection.send_text(text.to_owned()))
+            .map_err(|_| NsocketStatus::CoreError)
     })
     .map(|_| NsocketStatus::Ok)
     .unwrap_or_else(|e| e)
@@ -131,16 +125,10 @@ pub unsafe extern "C" fn nsocket_connection_send_binary(
 ) -> NsocketStatus {
     ffi(|| {
         let bytes = bytes(data, len)?;
-        let o = handle::get(id).map_err(|_| NsocketStatus::InvalidHandle)?;
-        runtime::get()
-            .map_err(|_| NsocketStatus::RuntimeError)?
-            .block_on(async {
-                let o = o.lock().await;
-                match &*o {
-                    Object::Connection(c) => core(c.send_binary(bytes).await),
-                    _ => Err(NsocketStatus::InvalidHandle),
-                }
-            })
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = get_connection(rt, id)?;
+        rt.block_on(connection.send_binary(bytes.to_vec()))
+            .map_err(|_| NsocketStatus::CoreError)
     })
     .map(|_| NsocketStatus::Ok)
     .unwrap_or_else(|e| e)
@@ -161,21 +149,16 @@ pub unsafe extern "C" fn nsocket_connection_receive(
             *data = std::ptr::null_mut();
             *len = 0
         };
-        let o = handle::get(id).map_err(|_| NsocketStatus::InvalidHandle)?;
-        let m = runtime::get()
-            .map_err(|_| NsocketStatus::RuntimeError)?
-            .block_on(async {
-                let o = o.lock().await;
-                match &*o {
-                    Object::Connection(c) => core(c.recv().await),
-                    _ => Err(NsocketStatus::InvalidHandle),
-                }
-            })?;
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = get_connection(rt, id)?;
+        let m = rt
+            .block_on(connection.recv())
+            .map_err(|_| NsocketStatus::CoreError)?;
         match m {
             Some(nsocket_core::Message::Text(t)) => put(1, t.as_bytes().to_vec(), kind, data, len),
             Some(nsocket_core::Message::Binary(b)) => put(2, b.to_vec(), kind, data, len),
+            Some(nsocket_core::Message::Close(_)) | None => Ok(()),
             Some(_) => Err(NsocketStatus::CoreError),
-            None => Ok(()),
         }
     })
     .map(|_| NsocketStatus::Ok)
@@ -188,6 +171,31 @@ pub extern "C" fn nsocket_connection_destroy(id: u64) -> NsocketStatus {
     } else {
         NsocketStatus::InvalidHandle
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nsocket_connection_close(id: u64) -> NsocketStatus {
+    ffi(|| {
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = get_connection(rt, id)?;
+        rt.block_on(connection.close())
+            .map_err(|_| NsocketStatus::CoreError)
+    })
+    .map(|_| NsocketStatus::Ok)
+    .unwrap_or_else(|e| e)
+}
+fn get_connection(
+    rt: &tokio::runtime::Runtime,
+    id: u64,
+) -> Result<std::sync::Arc<nsocket_core::WebSocketConnection>, NsocketStatus> {
+    let object = handle::get(id).map_err(|_| NsocketStatus::InvalidHandle)?;
+    rt.block_on(async {
+        let object = object.lock().await;
+        match &*object {
+            Object::Connection(connection) => Ok(connection.clone()),
+            _ => Err(NsocketStatus::InvalidHandle),
+        }
+    })
 }
 fn input(p: *const u8, n: u64) -> Result<&'static str, NsocketStatus> {
     str::from_utf8(bytes(p, n)?).map_err(|_| NsocketStatus::InvalidArgument)

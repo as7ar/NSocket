@@ -1,13 +1,14 @@
-use tokio_tungstenite::tungstenite::Message;
 use crate::{
     config::SocketConfig,
     connection::WebSocketConnection,
     error::{Error, Result},
 };
+use std::sync::Arc;
+use tokio_tungstenite::tungstenite::Message;
 
 pub struct WebSocketClient {
     config: SocketConfig,
-    connection: Option<WebSocketConnection>,
+    connection: Option<Arc<WebSocketConnection>>,
 }
 
 impl WebSocketClient {
@@ -27,10 +28,9 @@ impl WebSocketClient {
             return Err(Error::AlreadyConnected);
         }
 
-        let connection =
-            Self::connect_with_config(url, self.config.clone()).await?;
+        let connection = Self::connect_with_config(url, self.config.clone()).await?;
 
-        self.connection = Some(connection);
+        self.connection = Some(Arc::new(connection));
 
         Ok(())
     }
@@ -44,17 +44,18 @@ impl WebSocketClient {
     }
 
     pub async fn send(&self, message: Message) -> Result<()> {
-        let connection = self.connection.as_ref()
-            .ok_or(Error::NotConnected)?;
+        let connection = self.connection.as_ref().ok_or(Error::NotConnected)?;
 
         connection.send(message).await
     }
 
-    pub async fn receive(&mut self) -> Result<Option<Message>> {
-        let connection = self.connection.as_ref()
-            .ok_or(Error::NotConnected)?;
+    pub async fn receive(&self) -> Result<Option<Message>> {
+        self.connection_handle()?.recv().await
+    }
 
-        connection.recv().await
+    /// Returns a shared connection reference for adapters that receive concurrently with disconnect.
+    pub fn connection_handle(&self) -> Result<Arc<WebSocketConnection>> {
+        self.connection.as_ref().cloned().ok_or(Error::NotConnected)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -75,11 +76,9 @@ impl WebSocketClient {
         );
 
         let (stream, _) = match config.connect_timeout {
-            Some(duration) => {
-                timeout(duration, connect)
-                    .await
-                    .map_err(|_| Error::Timeout("connection"))??
-            }
+            Some(duration) => timeout(duration, connect)
+                .await
+                .map_err(|_| Error::Timeout("connection"))??,
             None => connect.await?,
         };
 

@@ -1,37 +1,35 @@
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch, Mutex},
+    sync::{Mutex, mpsc, oneshot, watch},
 };
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::Message,
-};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 use crate::error::{Error, Result};
 
 const CHANNEL_CAPACITY: usize = 64;
 
+struct OutgoingMessage {
+    message: Message,
+    close_ack: Option<oneshot::Sender<()>>,
+}
+
 pub struct WebSocketConnection {
-    outgoing: mpsc::Sender<Message>,
+    outgoing: mpsc::Sender<OutgoingMessage>,
     incoming: Mutex<mpsc::Receiver<Result<Message>>>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl WebSocketConnection {
-    pub(crate) fn new<S>(
-        stream: WebSocketStream<S>,
-    ) -> Self
+    pub(crate) fn new<S>(stream: WebSocketStream<S>) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (outgoing_tx, mut outgoing_rx) =
-            mpsc::channel::<Message>(CHANNEL_CAPACITY);
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<OutgoingMessage>(CHANNEL_CAPACITY);
 
-        let (incoming_tx, incoming_rx) =
-            mpsc::channel::<Result<Message>>(CHANNEL_CAPACITY);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<Result<Message>>(CHANNEL_CAPACITY);
 
-        let (flush_tx, mut flush_rx) =
-            mpsc::unbounded_channel::<()>();
+        let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<()>();
 
         let (shutdown_tx, _) = watch::channel(false);
 
@@ -55,9 +53,10 @@ impl WebSocketConnection {
                         }
 
                         message = outgoing_rx.recv() => {
-                            let Some(message) = message else {
+                            let Some(outgoing) = message else {
                                 break;
                             };
+                            let OutgoingMessage { message, close_ack } = outgoing;
 
                             let is_close = matches!(
                                 message,
@@ -74,6 +73,9 @@ impl WebSocketConnection {
                             }
 
                             if is_close {
+                                if let Some(ack) = close_ack {
+                                    let _ = ack.send(());
+                                }
                                 break;
                             }
                         }
@@ -164,27 +166,25 @@ impl WebSocketConnection {
         Self {
             outgoing: outgoing_tx,
             incoming: Mutex::new(incoming_rx),
+            shutdown: shutdown_tx,
         }
     }
 
     pub async fn send(&self, message: Message) -> Result<()> {
         self.outgoing
-            .send(message)
+            .send(OutgoingMessage {
+                message,
+                close_ack: None,
+            })
             .await
             .map_err(|_| Error::ConnectionClosed)
     }
 
-    pub async fn send_text(
-        &self,
-        message: impl Into<String>,
-    ) -> Result<()> {
+    pub async fn send_text(&self, message: impl Into<String>) -> Result<()> {
         self.send(Message::Text(message.into().into())).await
     }
 
-    pub async fn send_binary(
-        &self,
-        data: impl Into<Vec<u8>>,
-    ) -> Result<()> {
+    pub async fn send_binary(&self, data: impl Into<Vec<u8>>) -> Result<()> {
         self.send(Message::Binary(data.into().into())).await
     }
 
@@ -198,6 +198,24 @@ impl WebSocketConnection {
     }
 
     pub async fn close(&self) -> Result<()> {
-        self.send(Message::Close(None)).await
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .outgoing
+            .send(OutgoingMessage {
+                message: Message::Close(None),
+                close_ack: Some(ack_tx),
+            })
+            .await
+            .is_err()
+        {
+            self.shutdown.send_replace(true);
+            return Ok(());
+        }
+        if ack_rx.await.is_err() {
+            self.shutdown.send_replace(true);
+            return Ok(());
+        }
+        self.shutdown.send_replace(true);
+        Ok(())
     }
 }
