@@ -1,0 +1,8 @@
+[package]
+name = "nsocket-test"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nsocket-core = { path = "../nsocket-core" }
+tokio = "1.54.1"

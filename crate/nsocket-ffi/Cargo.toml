@@ -1,0 +1,15 @@
+[package]
+name = "nsocket-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nsocket-core = { path = "../nsocket-core" }
+
+[build-dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+serde_json = "1"
