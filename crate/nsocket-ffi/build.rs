@@ -14,8 +14,8 @@ fn main() {
     let syntax = syn::parse_file(&source)
         .expect("failed to parse nsocket-ffi Rust source for FassionFruit metadata");
 
-    let structure_names: HashSet<String> = syntax
-        .items
+    let items = collect_items(&syntax.items);
+    let structure_names: HashSet<String> = items
         .iter()
         .filter_map(|item| match item {
             Item::Struct(value) if has_repr_c(&value.attrs) => Some(value.ident.to_string()),
@@ -27,7 +27,7 @@ fn main() {
     let mut functions = Vec::new();
     let mut structures = Vec::new();
 
-    for item in &syntax.items {
+    for item in &items {
         match item {
             Item::Fn(function) => {
                 let Some(abi) = &function.sig.abi else {
@@ -183,6 +183,19 @@ fn main() {
         .expect("failed to write FassionFruit metadata");
 }
 
+fn collect_items(items: &[Item]) -> Vec<&Item> {
+    let mut collected = Vec::new();
+    for item in items {
+        collected.push(item);
+        if let Item::Mod(module) = item {
+            if let Some((_, nested)) = &module.content {
+                collected.extend(collect_items(nested));
+            }
+        }
+    }
+    collected
+}
+
 fn has_repr_c(attributes: &[syn::Attribute]) -> bool {
     attributes.iter().any(|attribute| {
         if !attribute.path().is_ident("repr") {
@@ -229,6 +242,7 @@ fn map_type(ty: &Type, structures: &HashSet<String>) -> Option<String> {
                 "i16" | "u16" => Some("i16".to_owned()),
                 "i32" | "u32" => Some("i32".to_owned()),
                 "i64" | "u64" => Some("i64".to_owned()),
+                "NsocketStatus" => Some("i32".to_owned()),
                 "f32" => Some("f32".to_owned()),
                 "f64" => Some("f64".to_owned()),
                 "c_char" => Some("i8".to_owned()),

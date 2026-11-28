@@ -1,11 +1,8 @@
-use std::{
-    net::SocketAddr,
-    sync::RwLock,
-};
+use std::{net::SocketAddr, sync::RwLock};
 
 use tokio::{
-    net::{lookup_host, TcpListener, TcpStream, ToSocketAddrs},
-    sync::{watch, Mutex},
+    net::{TcpListener, TcpStream, ToSocketAddrs, lookup_host},
+    sync::{Mutex, watch},
     time::timeout,
 };
 use tokio_tungstenite::accept_async_with_config;
@@ -19,15 +16,13 @@ use crate::{
 pub struct WebSocketServer {
     address: SocketAddr,
     local_addr: RwLock<Option<SocketAddr>>,
-    listener: Mutex<Option<TcpListener>>,
+    listener: Mutex<Option<std::sync::Arc<TcpListener>>>,
     shutdown: watch::Sender<bool>,
     config: SocketConfig,
 }
 
 impl WebSocketServer {
-    pub async fn new(
-        address: impl ToSocketAddrs,
-    ) -> Result<Self> {
+    pub async fn new(address: impl ToSocketAddrs) -> Result<Self> {
         Self::new_with_config(address, SocketConfig::default()).await
     }
 
@@ -51,9 +46,7 @@ impl WebSocketServer {
         })
     }
 
-    pub async fn bind(
-        address: impl ToSocketAddrs,
-    ) -> Result<Self> {
+    pub async fn bind(address: impl ToSocketAddrs) -> Result<Self> {
         Self::bind_with_config(address, SocketConfig::default()).await
     }
 
@@ -77,11 +70,12 @@ impl WebSocketServer {
         let tcp_listener = TcpListener::bind(self.address).await?;
         let local_addr = tcp_listener.local_addr()?;
 
-        *self.local_addr
+        *self
+            .local_addr
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(local_addr);
 
-        *listener = Some(tcp_listener);
+        *listener = Some(std::sync::Arc::new(tcp_listener));
         self.shutdown.send_replace(false);
 
         Ok(())
@@ -93,7 +87,8 @@ impl WebSocketServer {
         let mut listener = self.listener.lock().await;
         listener.take();
 
-        *self.local_addr
+        *self
+            .local_addr
             .write()
             .unwrap_or_else(|error| error.into_inner()) = None;
 
@@ -104,10 +99,12 @@ impl WebSocketServer {
         let mut shutdown = self.shutdown.subscribe();
 
         let stream = {
-            let listener = self.listener.lock().await;
-
-            let listener = listener
+            let listener = self
+                .listener
+                .lock()
+                .await
                 .as_ref()
+                .cloned()
                 .ok_or(Error::ServerNotRunning)?;
 
             let (stream, _) = tokio::select! {
@@ -122,17 +119,12 @@ impl WebSocketServer {
 
         self.configure_stream(&stream)?;
 
-        let handshake = accept_async_with_config(
-            stream,
-            Some(self.config.websocket_config()),
-        );
+        let handshake = accept_async_with_config(stream, Some(self.config.websocket_config()));
 
         let websocket = match self.config.handshake_timeout {
-            Some(duration) => {
-                timeout(duration, handshake)
-                    .await
-                    .map_err(|_| Error::Timeout("handshake"))??
-            }
+            Some(duration) => timeout(duration, handshake)
+                .await
+                .map_err(|_| Error::Timeout("handshake"))??,
             None => handshake.await?,
         };
 
@@ -144,7 +136,8 @@ impl WebSocketServer {
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        *self.local_addr
+        *self
+            .local_addr
             .read()
             .unwrap_or_else(|error| error.into_inner())
     }

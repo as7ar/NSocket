@@ -8,6 +8,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 nsocket-core = { path = "../nsocket-core" }
+tokio.workspace = true
 
 [build-dependencies]
 syn = { version = "2", features = ["full"] }
