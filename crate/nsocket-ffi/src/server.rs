@@ -31,6 +31,39 @@ pub unsafe extern "C" fn nsocket_server_create(
     .map(|_| NsocketStatus::Ok)
     .unwrap_or_else(|e| e)
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsocket_server_create_with_subprotocol(
+    address: *const u8,
+    address_len: u64,
+    subprotocol: *const u8,
+    subprotocol_len: u64,
+    out: *mut u64,
+) -> NsocketStatus {
+    ffi(|| {
+        if out.is_null() {
+            return Err(NsocketStatus::InvalidArgument);
+        }
+        let address = input(address, address_len)?;
+        let subprotocol = input(subprotocol, subprotocol_len)?;
+        let subprotocol = (!subprotocol.is_empty()).then(|| subprotocol.to_owned());
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let server = rt
+            .block_on(nsocket_core::WebSocketServer::new_with_subprotocol(
+                address,
+                subprotocol,
+            ))
+            .map_err(|_| NsocketStatus::CoreError)?;
+        let id = handle::insert(Object::Server(std::sync::Arc::new(server)));
+        if id == 0 {
+            return Err(NsocketStatus::RuntimeError);
+        }
+        unsafe { *out = id };
+        Ok(())
+    })
+    .map(|_| NsocketStatus::Ok)
+    .unwrap_or_else(|e| e)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn nsocket_server_start(id: u64) -> NsocketStatus {
     ffi(|| {
@@ -133,6 +166,23 @@ pub unsafe extern "C" fn nsocket_connection_send_binary(
     .map(|_| NsocketStatus::Ok)
     .unwrap_or_else(|e| e)
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsocket_connection_send_ping(
+    id: u64,
+    data: *const u8,
+    len: u64,
+) -> NsocketStatus {
+    ffi(|| {
+        let payload = bytes(data, len)?;
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = get_connection(rt, id)?;
+        rt.block_on(connection.send(nsocket_core::Message::Ping(payload.to_vec().into())))
+            .map_err(|_| NsocketStatus::CoreError)
+    })
+    .map(|_| NsocketStatus::Ok)
+    .unwrap_or_else(|e| e)
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsocket_connection_receive(
     id: u64,
@@ -157,7 +207,13 @@ pub unsafe extern "C" fn nsocket_connection_receive(
         match m {
             Some(nsocket_core::Message::Text(t)) => put(1, t.as_bytes().to_vec(), kind, data, len),
             Some(nsocket_core::Message::Binary(b)) => put(2, b.to_vec(), kind, data, len),
-            Some(nsocket_core::Message::Close(_)) | None => Ok(()),
+            Some(nsocket_core::Message::Ping(b)) => put(3, b.to_vec(), kind, data, len),
+            Some(nsocket_core::Message::Pong(b)) => put(4, b.to_vec(), kind, data, len),
+            Some(nsocket_core::Message::Close(frame)) => {
+                let payload = close_payload(frame);
+                put(5, payload, kind, data, len)
+            }
+            None => Ok(()),
             Some(_) => Err(NsocketStatus::CoreError),
         }
     })
@@ -180,6 +236,55 @@ pub extern "C" fn nsocket_connection_close(id: u64) -> NsocketStatus {
         let connection = get_connection(rt, id)?;
         rt.block_on(connection.close())
             .map_err(|_| NsocketStatus::CoreError)
+    })
+    .map(|_| NsocketStatus::Ok)
+    .unwrap_or_else(|e| e)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsocket_connection_close_with_reason(
+    id: u64,
+    code: u32,
+    reason: *const u8,
+    reason_len: u64,
+) -> NsocketStatus {
+    ffi(|| {
+        let code = u16::try_from(code).map_err(|_| NsocketStatus::InvalidArgument)?;
+        let reason = input(reason, reason_len)?;
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = get_connection(rt, id)?;
+        rt.block_on(connection.close_with_reason(code, reason))
+            .map_err(|_| NsocketStatus::CoreError)
+    })
+    .map(|_| NsocketStatus::Ok)
+    .unwrap_or_else(|e| e)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsocket_connection_get_subprotocol(
+    id: u64,
+    data: *mut *mut u8,
+    len: *mut u64,
+) -> NsocketStatus {
+    ffi(|| {
+        if data.is_null() || len.is_null() {
+            return Err(NsocketStatus::InvalidArgument);
+        }
+        unsafe {
+            *data = std::ptr::null_mut();
+            *len = 0
+        };
+        let rt = runtime::get().map_err(|_| NsocketStatus::RuntimeError)?;
+        let connection = get_connection(rt, id)?;
+        if let Some(protocol) = connection.subprotocol() {
+            let mut bytes = protocol.as_bytes().to_vec();
+            unsafe {
+                *data = bytes.as_mut_ptr();
+                *len = bytes.len() as u64;
+            }
+            std::mem::forget(bytes);
+        }
+        Ok(())
     })
     .map(|_| NsocketStatus::Ok)
     .unwrap_or_else(|e| e)
@@ -230,4 +335,14 @@ fn put(
         *len = n
     };
     Ok(())
+}
+
+fn close_payload(frame: Option<nsocket_core::CloseFrame>) -> Vec<u8> {
+    let Some(frame) = frame else {
+        return Vec::new();
+    };
+    let mut payload = Vec::with_capacity(2 + frame.reason.len());
+    payload.extend_from_slice(&u16::from(frame.code).to_be_bytes());
+    payload.extend_from_slice(frame.reason.as_bytes());
+    payload
 }

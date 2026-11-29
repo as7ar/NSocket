@@ -31,6 +31,15 @@ pub enum Error {
 
     #[error("Server is not running")]
     ServerNotRunning,
+
+    #[error("Invalid WebSocket option: {0}")]
+    InvalidOption(String),
+
+    #[error("Invalid WebSocket close code: {0}")]
+    InvalidCloseCode(u16),
+
+    #[error("WebSocket close reason must be at most 123 UTF-8 bytes")]
+    InvalidCloseReason,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

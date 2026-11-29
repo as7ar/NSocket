@@ -14,6 +14,8 @@ data class Receive(val message: NMessage) : NSocketEvent
 
 data object Disconnect : NSocketEvent
 
+data class Closed(val code: Int?, val reason: String) : NSocketEvent
+
 data class Failure(val cause: Throwable) : NSocketEvent
 
 data class ListenerFailure(

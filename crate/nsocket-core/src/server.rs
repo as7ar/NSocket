@@ -1,11 +1,17 @@
-use std::{net::SocketAddr, sync::RwLock};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex as StdMutex, RwLock},
+};
 
 use tokio::{
     net::{TcpListener, TcpStream, ToSocketAddrs, lookup_host},
     sync::{Mutex, watch},
     time::timeout,
 };
-use tokio_tungstenite::accept_async_with_config;
+use tokio_tungstenite::{
+    accept_hdr_async_with_config,
+    tungstenite::http::{HeaderValue, header::SEC_WEBSOCKET_PROTOCOL},
+};
 
 use crate::{
     config::SocketConfig,
@@ -19,6 +25,7 @@ pub struct WebSocketServer {
     listener: Mutex<Option<std::sync::Arc<TcpListener>>>,
     shutdown: watch::Sender<bool>,
     config: SocketConfig,
+    subprotocol: Option<String>,
 }
 
 impl WebSocketServer {
@@ -30,6 +37,21 @@ impl WebSocketServer {
         address: impl ToSocketAddrs,
         config: SocketConfig,
     ) -> Result<Self> {
+        Self::new_with_config_and_subprotocol(address, config, None).await
+    }
+
+    pub async fn new_with_subprotocol(
+        address: impl ToSocketAddrs,
+        subprotocol: Option<String>,
+    ) -> Result<Self> {
+        Self::new_with_config_and_subprotocol(address, SocketConfig::default(), subprotocol).await
+    }
+
+    pub async fn new_with_config_and_subprotocol(
+        address: impl ToSocketAddrs,
+        config: SocketConfig,
+        subprotocol: Option<String>,
+    ) -> Result<Self> {
         let address = lookup_host(address)
             .await?
             .next()
@@ -37,12 +59,25 @@ impl WebSocketServer {
 
         let (shutdown, _) = watch::channel(true);
 
+        let subprotocol = match subprotocol {
+            Some(value) => {
+                if !is_subprotocol_token(&value) {
+                    return Err(Error::InvalidOption(
+                        "invalid server subprotocol".to_owned(),
+                    ));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+
         Ok(Self {
             address,
             local_addr: RwLock::new(None),
             listener: Mutex::new(None),
             shutdown,
             config,
+            subprotocol,
         })
     }
 
@@ -119,7 +154,34 @@ impl WebSocketServer {
 
         self.configure_stream(&stream)?;
 
-        let handshake = accept_async_with_config(stream, Some(self.config.websocket_config()));
+        let selected_subprotocol = Arc::new(StdMutex::new(None));
+        let selected_for_callback = selected_subprotocol.clone();
+        let supported = self.subprotocol.clone();
+        let handshake = accept_hdr_async_with_config(
+            stream,
+            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                  mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                if let Some(supported) = supported {
+                    let is_offered = request
+                        .headers()
+                        .get(SEC_WEBSOCKET_PROTOCOL)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.split(',').any(|item| item.trim() == supported));
+                    if is_offered {
+                        let header_value = HeaderValue::from_str(&supported)
+                            .expect("subprotocol must be a valid HTTP header value");
+                        response
+                            .headers_mut()
+                            .insert(SEC_WEBSOCKET_PROTOCOL, header_value);
+                        *selected_for_callback
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(supported);
+                    }
+                }
+                Ok(response)
+            },
+            Some(self.config.websocket_config()),
+        );
 
         let websocket = match self.config.handshake_timeout {
             Some(duration) => timeout(duration, handshake)
@@ -128,7 +190,14 @@ impl WebSocketServer {
             None => handshake.await?,
         };
 
-        Ok(WebSocketConnection::new(websocket))
+        let subprotocol = selected_subprotocol
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(WebSocketConnection::new_with_subprotocol(
+            websocket,
+            subprotocol,
+        ))
     }
 
     pub fn is_running(&self) -> bool {
@@ -146,4 +215,16 @@ impl WebSocketServer {
         stream.set_nodelay(self.config.tcp_nodelay)?;
         Ok(())
     }
+}
+
+fn is_subprotocol_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        ..=b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
 }

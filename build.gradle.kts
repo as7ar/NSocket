@@ -2,7 +2,7 @@ import io.github.fassionfruit.gradle.NativeBuildSystem
 
 plugins {
     kotlin("jvm") version "2.4.21"
-    id("io.github.fassionfruit") version "0.5.1"
+    id("io.github.fassionfruit") version "0.5.2"
 }
 
 group = "io.github.asxar"

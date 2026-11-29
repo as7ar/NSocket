@@ -3,7 +3,13 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Mutex, mpsc, oneshot, watch},
 };
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        protocol::frame::{CloseFrame, coding::CloseCode},
+    },
+};
 
 use crate::error::{Error, Result};
 
@@ -18,10 +24,21 @@ pub struct WebSocketConnection {
     outgoing: mpsc::Sender<OutgoingMessage>,
     incoming: Mutex<mpsc::Receiver<Result<Message>>>,
     shutdown: watch::Sender<bool>,
+    subprotocol: Option<String>,
 }
 
 impl WebSocketConnection {
     pub(crate) fn new<S>(stream: WebSocketStream<S>) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::new_with_subprotocol(stream, None)
+    }
+
+    pub(crate) fn new_with_subprotocol<S>(
+        stream: WebSocketStream<S>,
+        subprotocol: Option<String>,
+    ) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -167,7 +184,12 @@ impl WebSocketConnection {
             outgoing: outgoing_tx,
             incoming: Mutex::new(incoming_rx),
             shutdown: shutdown_tx,
+            subprotocol,
         }
+    }
+
+    pub fn subprotocol(&self) -> Option<&str> {
+        self.subprotocol.as_deref()
     }
 
     pub async fn send(&self, message: Message) -> Result<()> {
@@ -198,11 +220,26 @@ impl WebSocketConnection {
     }
 
     pub async fn close(&self) -> Result<()> {
+        self.close_with_reason(1000, "").await
+    }
+
+    pub async fn close_with_reason(&self, code: u16, reason: impl Into<String>) -> Result<()> {
+        let code = CloseCode::from(code);
+        if !code.is_allowed() {
+            return Err(Error::InvalidCloseCode(u16::from(code)));
+        }
+        let reason = reason.into();
+        if reason.len() > 123 {
+            return Err(Error::InvalidCloseReason);
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
         if self
             .outgoing
             .send(OutgoingMessage {
-                message: Message::Close(None),
+                message: Message::Close(Some(CloseFrame {
+                    code,
+                    reason: reason.into(),
+                })),
                 close_ack: Some(ack_tx),
             })
             .await

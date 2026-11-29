@@ -1,13 +1,13 @@
 mod client;
+mod config;
 mod connection;
 mod error;
 mod server;
-mod config;
 
 pub use client::*;
+pub use config::*;
 pub use connection::*;
 pub use error::*;
 pub use server::*;
-pub use config::*;
 
-pub use tokio_tungstenite::tungstenite::Message;
+pub use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};

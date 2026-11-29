@@ -15,7 +15,10 @@ import java.lang.foreign.ValueLayout
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Synchronous Kotlin wrapper around a native WebSocket server. */
-class NServer(address: String) : AutoCloseable {
+class NServer @JvmOverloads constructor(
+    address: String,
+    private val subprotocol: String? = null,
+) : AutoCloseable {
     @Volatile
     private var handle: Long
     private val events = EventDispatcher()
@@ -27,7 +30,18 @@ class NServer(address: String) : AutoCloseable {
         Arena.ofConfined().use { arena ->
             val out = arena.allocate(ValueLayout.JAVA_LONG)
             withUtf8(address) { memory, size ->
-                checkStatus(NativeNSocket.nsocket_server_create(memory, size, out), "create server")
+                withUtf8(subprotocol.orEmpty()) { protocolMemory, protocolSize ->
+                    checkStatus(
+                        NativeNSocket.nsocket_server_create_with_subprotocol(
+                            memory,
+                            size,
+                            protocolMemory,
+                            protocolSize,
+                            out,
+                        ),
+                        "create server",
+                    )
+                }
             }
             handle = out.get(ValueLayout.JAVA_LONG, 0)
         }
